@@ -17,6 +17,7 @@ declare
   normalized_member_ids uuid[];
   existing_conversation_id uuid;
   lock_key text;
+  is_direct boolean;
 begin
   if caller_id is null then
     raise exception 'Authentication required';
@@ -27,11 +28,14 @@ begin
   from unnest(coalesce(p_member_ids, '{}'::uuid[]) || array[caller_id]) as member_id
   where member_id is not null;
 
-  if not coalesce(p_is_group, false) then
-    if coalesce(cardinality(normalized_member_ids), 0) <> 2 then
-      raise exception 'A direct conversation must contain exactly two distinct users';
-    end if;
+  is_direct := not coalesce(p_is_group, false)
+    and coalesce(cardinality(normalized_member_ids), 0) = 2;
 
+  if not coalesce(p_is_group, false) and not is_direct then
+    raise exception 'A direct conversation must contain exactly two distinct users';
+  end if;
+
+  if is_direct then
     -- Stable lock for the pair: serialize attempts to create the same direct chat.
     lock_key := normalized_member_ids[1]::text || ':' || normalized_member_ids[2]::text;
     perform pg_advisory_xact_lock(hashtextextended(lock_key, 0));
@@ -46,6 +50,9 @@ begin
     group by c.id
     having count(distinct cm.user_id) = 2
        and array_agg(distinct cm.user_id order by cm.user_id) = normalized_member_ids
+       -- Never reuse a group chat that happens to contain this pair.
+       and (select count(*) from public.conversation_members all_cm
+            where all_cm.conversation_id = c.id) = 2
     order by c.created_at
     limit 1;
 
